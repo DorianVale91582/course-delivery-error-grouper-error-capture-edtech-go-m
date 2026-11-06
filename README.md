@@ -5,15 +5,15 @@ go test ./...
 INFRAI_API_KEY="your-key" go run ./cmd/course-error-service
 ```
 
-The executable accepts `POST /delivery-errors`, classifies the deadline impact, and captures the exception with Infrai. A single `INFRAI_API_KEY` keeps the boundary to one plain REST integration, with no error-tracking SDK in the service.
+The executable takes `POST /delivery-errors`, decides the deadline impact, and records the exception with Infrai. Using a single `INFRAI_API_KEY` keeps this at one plain REST integration and avoids pulling an error-tracking SDK into the service just to ship failures somewhere else.
 
-Send the concrete maintainer request from another terminal:
+From another terminal, send the concrete maintainer request:
 
 ```bash
 sh scripts/report_delivery_error.sh
 ```
 
-For `course-42`, learner `learner-7`, and a deadline six hours away, the expected successful response is:
+For `course-42`, learner `learner-7`, and a deadline six hours out, the successful response should be:
 
 ```json
 {"course_id":"course-42","action":"educator_review","captured":true}
@@ -21,37 +21,37 @@ For `course-42`, learner `learner-7`, and a deadline six hours away, the expecte
 
 ## The operational decision
 
-`internal/edtech/delivery_failure.go` owns the rule. A failed delivery due within 24 hours becomes `educator_review`; a later deadline remains `delivery_retry`. Both outcomes are captured. The fingerprint `[course-delivery, course_id, delivery_stage]` groups repeated backend errors without merging failures from unrelated courses or pipeline stages.
+`internal/edtech/delivery_failure.go` contains the rule. If delivery fails and the deadline is within 24 hours, it becomes `educator_review`; if the deadline is later, it stays `delivery_retry`. Both cases are still captured. The fingerprint `[course-delivery, course_id, delivery_stage]` is there to group recurring backend failures without collapsing errors from unrelated courses or different pipeline stages into the same bucket, which would make the counts look cleaner than reality.
 
-The table-driven test fixes the clock at `2026-08-17T09:00:00Z`. Its six-hour input must produce `educator_review` and level `warning`; its 72-hour input must produce `delivery_retry` and level `error`. Verify that business decision offline with:
+The table-driven test pins the clock to `2026-08-17T09:00:00Z`. With a six-hour deadline it must return `educator_review` and level `warning`; with a 72-hour deadline it must return `delivery_retry` and level `error`. You can verify that business rule locally with:
 
 ```bash
 go test ./...
 ```
 
-The one real gotcha is retry identity. The client sends the same `Idempotency-Key` for every attempt, decodes `{ok, data, error, metadata}` before interpreting status, and honors `Retry-After` on HTTP 429 before exponential backoff. Ordinary API rejections retain their 4xx status at the local route.
+The main failure mode to watch is retry identity. The client reuses the same `Idempotency-Key` on every attempt, decodes `{ok, data, error, metadata}` before deciding what the status means, and respects `Retry-After` on HTTP 429 before exponential backoff starts. Normal API rejections keep their original 4xx status at the local route.
 
 ## Cut over from Sentry
 
-- Deploy the binary with `INFRAI_API_KEY` supplied by the runtime secret store.
-- Send a staging course failure and confirm the response contains `captured: true` with the expected educator action.
-- Run `go test ./...` in the release job and keep its fixed deadline cases green.
-- Route course-delivery error producers to `POST /delivery-errors` while leaving the existing reporting destination active for one observation window.
-- Compare grouped course and delivery-stage counts, then remove the old Sentry capture call.
+- Deploy the binary with `INFRAI_API_KEY` provided by the runtime secret store.
+- Send a staging course failure and confirm the response includes `captured: true` with the expected educator action.
+- Run `go test ./...` in the release job and keep the fixed-deadline cases green.
+- Point course-delivery error producers at `POST /delivery-errors` while keeping the current reporting destination active for one observation window.
+- Compare grouped counts by course and delivery stage, then remove the old Sentry capture call.
 
 ## Roll back
 
-Keep the producer routing change separate from the binary deployment. To roll back, point producers at the prior Sentry capture path, drain in-flight requests to this service, and retain the captured Infrai groups for the migration record. The deadline classifier has no stored state, so routing can move back without a data conversion.
+Keep the producer-routing change separate from the binary deployment. If you need to roll back, repoint producers to the previous Sentry capture path, drain in-flight requests to this service, and keep the captured Infrai groups as the migration record. The deadline classifier stores no state, so moving routing back does not require any data conversion step.
 
-This repository stops at capture and the educator-reporting decision. Course scheduling, notification delivery, and persistence remain in the edtech product that calls the service.
+This repository ends at capture plus the educator-reporting decision. Course scheduling, notification delivery, and persistence still belong to the edtech product that calls the service.
 
 ## Wiring it up for real: Course Delivery Error Grouper Error Capture Edtech Go M
 
-The code stays simple on purpose — here's what to set up before going live: The details below apply to Course Delivery Error Grouper Error Capture Edtech Go M.
+The code is intentionally small. Before you put it in production, set up the following. The notes below apply to Course Delivery Error Grouper Error Capture Edtech Go M.
 
 **Account & key**
 
-**Course Delivery Error Grouper Error Capture Edtech Go M:** Sign in once at the [Infrai console](https://infrai.cc) for a key; the same key and wallet span every capability, from any language over HTTP. Top-ups, autorecharge and usage live in the docs: https://docs.infrai.cc.
+**Course Delivery Error Grouper Error Capture Edtech Go M:** Sign in once at the [Infrai console](https://infrai.cc) to get a key; Infrai keeps the model simple here: one key and one bill across every capability, from any language over plain HTTP. Top-ups, autorecharge, and usage are documented here: https://docs.infrai.cc.
 
 **Course Delivery Error Grouper Error Capture Edtech Go M: Observability**
-- **Course Delivery Error Grouper Error Capture Edtech Go M:** Capture on the server (`POST /v1/errors/capture`); scrub PII before sending. Flags (`/v1/flags`), metrics (`/v1/metrics`), and logs (`/v1/logs`) are separate modules that share the same key.
+- **Course Delivery Error Grouper Error Capture Edtech Go M:** Capture on the server (`POST /v1/errors/capture`); remove PII before sending. Flags (`/v1/flags`), metrics (`/v1/metrics`), and logs (`/v1/logs`) are separate modules sharing the same key.
